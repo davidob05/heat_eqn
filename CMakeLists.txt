@@ -20,6 +20,7 @@ include(CTest)
 
 add_library(heat_solver 
     src/core/grid.cpp 
+    src/core/field2d.cpp
     src/core/initialise_rod.cpp 
     src/verifier/verifier.cpp 
     src/solver/explicit/time_step.cpp 
@@ -47,7 +48,8 @@ add_executable(unit_tests
     tests/test_tridiagonal.cpp 
     tests/test_backward_euler.cpp 
     tests/test_crank_nicolson.cpp
-    tests/test_time_order.cpp)
+    tests/test_time_order.cpp
+    tests/test_field2d.cpp)
 
 foreach(target IN ITEMS heat_solver Main Bench unit_tests)
     if(MSVC)
