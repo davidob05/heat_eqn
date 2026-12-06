@@ -30,7 +30,8 @@ add_library(heat_solver
     src/solver/implicit/tridiagonal.cpp 
     src/solver/implicit/backward_euler.cpp 
     src/solver/implicit/crank_nicolson.cpp 
-    src/solver/scheme.cpp)
+    src/solver/scheme.cpp
+    src/solver/explicit/time_step_2d.cpp)
 
 target_include_directories(heat_solver PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
@@ -49,7 +50,8 @@ add_executable(unit_tests
     tests/test_backward_euler.cpp 
     tests/test_crank_nicolson.cpp
     tests/test_time_order.cpp
-    tests/test_field2d.cpp)
+    tests/test_field2d.cpp
+    tests/test_field2d_explicit.cpp)
 
 foreach(target IN ITEMS heat_solver Main Bench unit_tests)
     if(MSVC)
