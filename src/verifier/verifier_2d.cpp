@@ -4,6 +4,6 @@
 
 namespace heat{
     double exact_soln_2d(double x, double y, double t, double alpha){
-        return x + y + t + alpha;
+        return exp(-2.0*alpha*pi*pi*t)*sin(pi*x)*sin(pi*y);
     }
 }
