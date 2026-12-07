@@ -27,5 +27,7 @@ namespace heat{
             double dy() const { return _dy; };
             double x(std::size_t i) const { return _dx * static_cast<double>(i); };
             double y(std::size_t j) const { return _dy * static_cast<double>(j); };
+            std::size_t col_count() const { return nx+1; };
+            std::size_t row_count() const { return ny+1; };
     };
 }
