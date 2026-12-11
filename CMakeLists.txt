@@ -53,7 +53,8 @@ add_executable(unit_tests
     tests/test_time_order.cpp
     tests/test_field2d.cpp
     tests/test_field2d_explicit.cpp
-    tests/test_verifier_2d.cpp)
+    tests/test_verifier_2d.cpp
+    tests/test_convergence_2d.cpp)
 
 foreach(target IN ITEMS heat_solver Main Bench unit_tests)
     if(MSVC)
