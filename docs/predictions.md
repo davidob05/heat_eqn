@@ -101,3 +101,146 @@ Crank-Nicolson is cheapest, then explicit, then Backward Euler. Backward Euler a
 This reverses the fixed-N result, where Backward Euler did about 27 times less work than explicit. Backward Euler pays off only when stability, not accuracy, limits the step, and a smooth sine mode is not that case.
 
 The counts are flops only. Divisions in the Thomas algorithm and the per-step vector allocations in the implicit schemes make the real implicit cost higher than the flop ratio suggests, which favours the explicit scheme further against Backward Euler.
+
+## Loop order in the 2D explicit step
+
+Written before any benchmark code for this comparison exists (at commit `592f0a1`). This section compares two orders of the double loop in `time_step_2d`:
+
+- **Row order** is the current code. The outer loop runs over rows `i` and the inner loop over columns `j`. `Field2D` stores the plane row by row (`row * (nx + 1) + col`), so the inner loop reads memory at unit stride.
+- **Column order** swaps the loops: the outer loop runs over `j` and the inner loop over `i`. Each inner step then jumps `8 * (N + 1)` bytes, one full row.
+
+The body of the loop, the flags and the accessors are the same in both orders. Only the nesting changes.
+
+### Hardware
+
+From `lscpu`, `getconf PAGESIZE` and `/sys/devices/system/cpu/cpu*/cache`:
+
+```
+$ lscpu | grep -E "Model name|L1d|L2|L3"
+Model name:                              AMD Ryzen AI 9 365 w/ Radeon 880M
+L1d cache:                               480 KiB (10 instances)
+L2 cache:                                10 MiB (10 instances)
+L3 cache:                                24 MiB (2 instances)
+$ getconf PAGESIZE
+4096
+```
+
+`lscpu` gives totals across all cores. The sizes that one single-threaded run sees are these:
+
+| Item | Value |
+|---|---|
+| CPU | AMD Ryzen AI 9 365 (Zen 5), 10 cores and 20 threads |
+| L1d | 48 KiB per core, 12-way, 64 sets, 64-byte lines |
+| L2 | 1 MiB per core, 16-way, 64-byte lines |
+| L3 | 16 MiB shared by the 4 Zen 5 cores (CPUs 0-3 and 10-13, up to 5.09 GHz). 8 MiB shared by the 6 Zen 5c cores (CPUs 4-9 and 14-19, up to 3.32 GHz) |
+| Page size | 4 KiB. Transparent huge pages are set to `madvise`, so a `std::vector` gets 4 KiB pages unless the code asks for huge pages |
+| Data TLB | About 96 entries in the L1 data TLB and about 4096 in the L2 data TLB. These are AMD's published Zen 5 figures and were not measured here. With 4 KiB pages, the L2 data TLB covers about 16 MiB |
+
+The two kinds of core differ by 1.5 times in clock speed and 2 times in L3 size. An unpinned run could land on either. All predictions below assume the run is pinned to CPU 0 (`taskset -c 0`), a Zen 5 core that ran at about 5.05 GHz in the earlier benchmarks.
+
+### Setup
+
+- Square grids with `nx = ny = N`. Each field holds `(N + 1)^2` doubles, and the step reads `current` and writes `next`, so the working set is `16 * (N + 1)^2` bytes.
+- Release build (`-O3`, SSE2 only, no FMA), the same as in the earlier benchmarks.
+- The result is time per interior point update, in ns: the time divided by `steps * (N - 1)^2`.
+- Sizes: `N` = 32, 64, 127, 128, 256, 512, 1024, 2048 and 4096. `N = 127` is there on purpose (see "Cache-set aliasing at N = 127" below).
+
+| `N` | Working set (two fields) | Where it lives (row order) |
+|---|---|---|
+| 32 | 17 KB | L1 |
+| 64 | 68 KB | L2 |
+| 127, 128 | 262 KB, 266 KB | L2 |
+| 256 | 1.06 MB | Just over L2, so mostly L2 with some L3 |
+| 512 | 4.2 MB | L3 |
+| 1024 | 16.8 MB | On the L3 edge (L3 is 16 MiB plus the 1 MiB L2, since L3 mostly holds lines evicted from L2) |
+| 2048 | 67 MB | DRAM |
+| 4096 | 268 MB | DRAM |
+
+### Model
+
+**Compute.** The loop body is `c + ry*(u - 2c + d) + rx*(l - 2c + r)`. With `2.0*c` turned into `c + c` and computed once, that is 7 additions or subtractions and 2 multiplications per point. The 1D runs fit an add-bound model: 4 additions per point on 2 add pipes predicts 2.0 cycles per point, and the scalar build measured 2.07 (see `results_runtime.md`). With 7 additions the 2D step needs about **3.5 cycles per point when scalar**, which is 0.69 ns. The 5 loads and 1 store per point fit easily within 4 loads and 2 stores per cycle.
+
+**Vectorisation.** This was checked with g++ 13.3.0 at `-O3 -DNDEBUG`, using `-fopt-info-vec-optimized` and `-S`, on the current `time_step_2d` and on a scratch column-order copy kept outside the repository. GCC vectorises both inner loops with 16-byte vectors, 2 points per pass. In both, the vector loop runs only after a run-time test that `next` and `current` do not overlap. In column order, the two lanes are rows `i` and `i + 1`. SSE2 has no gather instruction, so GCC builds each vector from two 8-byte loads: `movsd` fills the low half and `movhpd` fills the high half. It splits the store the same way, into `movlpd` and `movhpd`. Counts for one pass of each vectorised inner loop:
+
+| Per pass (2 points) | Row order | Column order |
+|---|---|---|
+| Loads | 5 `movupd` | 10 single-element (5 `movsd`, 5 `movhpd`) |
+| Packed additions or subtractions | 7 | 7 |
+| Packed multiplications | 2 | 2 |
+| Stores | 1 `movups` | 2 half stores (`movlpd`, `movhpd`) |
+| Register copies | 1 | 1 |
+| Index and loop control | 3 | 6 |
+| Total instructions | 19 | 28 |
+
+The arithmetic is identical. If both loops are limited by the add pipes, each costs `7 / (2 pipes * 2 lanes)` = **1.75 cycles per point** (0.35 ns). Column order also has twice the loads, twice the store operations and 5 high-half merges. The loads alone do not set the limit: 5 per point at about 4 per cycle is 1.25 cycles. Two things could push column order above the add bound, and neither was checked:
+
+- the merge inside `movhpd` may use a floating-point pipe that additions also need;
+- instruction issue. At about 8 per cycle (AMD's published figure, not checked), the 28 instructions take 3.5 cycles per pass, 1.75 per point, which is exactly at the add bound with no slack. The 19 instructions of row order take 2.4 cycles per pass, well below it.
+
+Predictions: row order runs at 1.75 to 2.0 cycles per point (0.35 to 0.40 ns), and column order at 1.75 to 2.3 cycles (0.35 to 0.45 ns). While the data is in L1, the ratio is 1.0 to 1.3, centred on 1.1. Compute therefore costs about the same in both orders, so the ratio at larger `N` measures mainly the cache and TLB effects below.
+
+An earlier draft of this section, written before any benchmark ran, assumed the column-order loop would stay scalar for lack of a gather instruction. It predicted a ratio of about 1.9 at small sizes. The compiler output above shows that assumption was wrong.
+
+**Memory, row order.** Each point reads 8 bytes of `current`, writes 8 bytes of `next`, and causes 8 more bytes of read-for-ownership on `next`, so 24 bytes per point. The accesses are sequential, so the prefetchers keep up. L2 and L3 deliver 24 bytes per point in well under the 2 cycles of compute, so the time per point should stay flat until the fields leave L3. From DRAM, 24 bytes per point at an assumed single-core bandwidth of about 30 GB/s gives 0.8 ns per point. The memory type and its real bandwidth were not checked, so treat 30 GB/s as anywhere from 25 to 50 GB/s.
+
+**Memory, column order.** The quantity that matters is the reuse distance. One column sweep touches one cache line per row in each field, so `2 * (N + 1)` lines. The next 7 columns reuse those same lines only if they are still in the cache.
+
+- When `128 * (N + 1)` bytes fit in L1 (48 KiB), 7 of every 8 accesses hit L1. In the absence of aliasing (see below), this holds up to about `N = 256`.
+- Above that, every access to a new row misses L1, so there are 2 misses per point. The sweep still fits in L2 for every size up to `N = 4096` (0.5 MB), so these misses hit L2. Only the first touch of each line goes further out.
+- Once a row is at least 4 KiB long (`N + 1 >= 512`), every row is on its own page. The column sweep then needs `2 * (N + 1)` TLB entries. That is more than the L1 data TLB (about 96) holds from `N = 256` upward. It fits in the L2 data TLB up to `N = 1024` (2,050 pages). It does not fit at `N = 2048` (4,098 pages) or `N = 4096` (8,194 pages), and from there almost every access to a new row needs a page-table walk, so about 2 walks per point.
+- The prefetchers do not cross 4 KiB page boundaries. For `N >= 512`, the first touch of each line in column order is therefore not prefetched. That is a latency cost which row order never pays.
+- At `N = 4096`, the cache lines holding page-table entries (one per row, 0.5 MB) plus the data lines of the sweep (0.5 MB) exceed the 1 MiB L2. Reused data lines then start to come from L3.
+
+**Cache-set aliasing at N = 127.** The L1 set is chosen by address bits 6 to 11, which lie inside the page offset. That makes the mapping fixed and independent of which physical pages the kernel hands out. At `N + 1 = 128` the row stride is exactly 1024 bytes, so a whole column maps to only 4 of the 64 L1 sets: 48 lines of room for the 128 lines each field needs. At `N = 128` the stride is 1032 bytes and a column spreads over all 64 sets. So column order at `N = 127` should miss L1 like the large grids do, while at `N = 128` it fits. Row order should not notice the difference. L2 is indexed by physical address, so with 4 KiB pages it has no such fixed aliasing.
+
+**Loop interchange.** GCC turns on `-floop-interchange` at `-O3`. If it swapped the column-order loops back, the comparison would be void. Checked with g++ 13.3.0 at `-O3 -DNDEBUG` on the scratch column-order copy: `-fopt-info-loop-optimized` reports no interchange, and in the `-S` output the inner loop still steps through rows. Why GCC did not interchange was not tested. Recheck this if the compiler or flags change.
+
+### Predicted results
+
+The ns per point values are at about 5.05 GHz on CPU 0. "Ratio" is column order divided by row order.
+
+| `N` | Row order (ns/point) | Row range | Column order (ns/point) | Column range | Ratio | What drives column order |
+|---|---|---|---|---|---|---|
+| 32 | 0.45 | 0.35 to 0.55 | 0.50 | 0.40 to 0.65 | 1.1 | Both vectorised, same additions. Short rows and short columns add the same loop overhead to both orders |
+| 64 | 0.40 | 0.35 to 0.50 | 0.44 | 0.35 to 0.55 | 1.1 | Both vectorised, same additions. Column order builds its vectors from half loads |
+| 127 | 0.40 | 0.35 to 0.75 | 1.1 | 0.9 to 1.6 | 2.8 | L1 set aliasing: 2 L1 misses per point |
+| 128 | 0.40 | 0.35 to 0.50 | 0.44 | 0.35 to 0.55 | 1.1 | Both vectorised, same additions. The column fits in L1 |
+| 256 | 0.40 | 0.35 to 0.75 | 0.9 | 0.75 to 1.3 | 2.3 | The column only just fits in L1. L1 data TLB misses |
+| 512 | 0.40 | 0.35 to 0.75 | 1.3 | 1.0 to 1.8 | 3.3 | 2 L1 misses per point, served by L2. L2 data TLB hits |
+| 1024 | 0.6 | 0.4 to 0.9 | 1.8 | 1.3 to 3.0 | 3 | Same as 512, plus unprefetched first touches from L3 or DRAM |
+| 2048 | 0.8 | 0.5 to 1.0 | 4 | 2 to 8 | 5 | Past the L2 data TLB: about 2 page walks per point |
+| 4096 | 0.8 | 0.5 to 1.0 | 6 | 3 to 12 | 7.5 | Page walks, and L2 overflows with page-table lines |
+
+### Main predictions, each one checkable on its own
+
+1. **Row order is flat while the data is in cache.** From `N = 64` to `N = 512`, the row-order time per point stays within 25% of its value at `N = 64`. It rises 1.5 to 2.5 times by `N = 2048`, when the fields reach DRAM.
+2. **Column order is never faster than row order**, at any size.
+3. **For small grids, there is almost no gap.** At `N` = 32, 64 and 128, the ratio is between 1.0 and 1.3, because both orders are vectorised and do the same 7 packed additions per 2 points.
+   - A ratio near 1 is the expected result. It says nothing about whether either loop vectorised; check that directly with `-fopt-info-vec-optimized`, which on g++ 13.3 reports both loops as vectorised.
+   - In the `release-novec` build, both orders are scalar, with the same 7 additions, 2 multiplications, 5 loads and 1 store per point. Both should be add-bound at about 3.5 cycles per point (0.69 ns), so the ratio there is 1.0 to 1.1.
+   - The control now has a narrower job. At these sizes, the difference between the default-build ratio and the `release-novec` ratio is the cost of building column vectors from half loads and splitting the stores. A default ratio above about 1.15, with the `release-novec` ratio still near 1, would mean the merges cost something.
+   - At large `N`, the `release-novec` build gives a second measurement of the cache and TLB effects, with compute equal in both orders.
+4. **Aliasing at N = 127.** Column order is 1.3 to 2 times slower at `N = 127` than at `N = 128`. Row order at the two sizes differs by less than 10%.
+5. **Column order has two steps, and the second is larger.** The first, between `N = 256` and `N = 512`, comes from losing L1 reuse. The second, between `N = 1024` and `N = 2048`, comes from leaving the reach of the L2 data TLB.
+6. **The largest ratio is at N = 4096**, at least 5.
+7. **Hardware counters** (`perf stat`, AMD events `ls_l1_d_tlb_miss.all` and `ls_l1_d_tlb_miss.all_l2_miss`, per point update):
+   - Row order: under 0.01 L1 data TLB misses at every size.
+   - Column order: about 2 L1 data TLB misses for `N >= 512`.
+   - Column order: almost no L2 data TLB misses up to `N = 1024`, and between 1 and 2 at `N = 2048` and `N = 4096`.
+   - At `N = 2048` the sweep needs 4,098 pages against about 4,096 entries, so the miss rate there is the least certain number in this list.
+
+### Uncertainty
+
+The DRAM bandwidth (about 30 GB/s), the page-walk cost (about 25 cycles, several in flight at once) and the TLB sizes are assumptions, not measurements. So the column-order times for `N >= 1024` could be off by about 2 times either way. Both loops are vectorised and do the same packed additions, so the small-grid ratios depend on one thing: whether the half loads, the `movhpd` merges, the split stores and the 9 extra instructions per pass cost anything beyond the add bound. That is not known in advance, which is why the ratio range there is 1.0 to 1.3 and not 1.0. Prediction 3 separates this cost from the rest using the `release-novec` control.
+
+### Requirements for the benchmark that follow from this
+
+- Pin the run to CPU 0. On a Zen 5c core, every time is about 1.5 times longer, and the L3 edge moves from about `N = 1000` to about `N = 700`.
+- Report ns per interior point update, as the median of several runs after a warm-up, with each timed run lasting at least about 0.1 s. `N = 32` is the one exception (see the next item).
+- **Prevent denormals.** Denormal arithmetic is much slower than normal arithmetic, and a slowdown from it would look like a cache effect.
+  - **Step limit.** At `rx = ry = 1/4`, the mode `sin(pi x) sin(pi y)` is multiplied each step by exactly `g = 1 - 2 sin^2(pi / 2N) = cos(pi / N)`, so `ln g` is about `-pi^2 / (2 N^2)`. At `N = 32`, `ln g = -0.004827`. Falling from amplitude 1 to the smallest normal double, `2.2e-308` (`ln = -708.4`), takes about **146,800 steps**. The interior point next to a corner starts at `sin^2(pi / 32) = 0.0096`, so it gets there about 960 steps sooner, at about 145,800 steps. At `N = 64`, the limit is about 588,000 steps.
+  - **Conflict at N = 32.** One step updates `31^2 = 961` points. At the predicted times, 0.1 s takes about 231,000 steps for row order (0.45 ns) and 208,000 for column order (0.50 ns). Even the slow end of the row range, 0.55 ns, needs 189,000 steps, and the fast end, 0.35 ns, needs 297,000. All of these are past 146,800, so every 0.1 s run at `N = 32` would reach denormals. At `N = 64`, 0.1 s is about 63,000 steps, far below the limit of 588,000, so only `N = 32` is affected.
+  - **Remedy: at N = 32 only, a timed run is a fixed 100,000 steps from amplitude 1.** At the end of such a run, the peak is about `1e-210` and the corner point about `1e-212`. That leaves about 45,800 steps of margin before the first point leaves the normal range. The run lasts about 43 ms at 0.45 ns (34 to 62 ms across the predicted range). The timer is not the limit: `steady_clock` resolves 1 ns, and two back-to-back calls take 20 to 26 ns (measured on CPU 0), so timer error is below 1e-6 of a 34 ms run. The 0.1 s minimum exists to average out interrupts and other system noise, which were not measured. To make up for the shorter run, take the median of 11 runs at `N = 32` instead of 5.
+  - **Why not a larger amplitude.** With `rx = ry = 1/4`, the centre weight `1 - 2rx - 2ry` is 0. Every new value is a weighted average of its neighbours with non-negative weights, so the field never grows. The compiled loop does form `c + c`, though, so the amplitude has to stay below about `9e307`, or `c + c` overflows to inf. Amplitude `1e300` allows about 290,000 steps, and the largest safe amplitude about 293,700. Both cover the central 231,000 but not the 297,000 needed at the fast end of the row-order range, so a larger amplitude could still fail inside the predicted range.
+  - **Pass condition.** After each timed run, every interior value of the field must be a normal double: `std::fpclassify(v) == FP_NORMAL`, so not zero, subnormal, inf or NaN. If any value fails, the benchmark stops with an error naming `N`, the loop order and the run, and does not report a time. This is stricter than checking only the largest value, for two reasons. The corner points go subnormal about 960 steps before the peak does. A subnormal value also falls to exactly 0 within about 7,500 more steps, so a run that passed through the subnormal range could end with zeros and no subnormals left. Every interior value of the single sine mode is positive and decays steadily, so if all values are normal at the end of a run, they were normal throughout it.
+- Compile both orders with the same flags, in the library, with the same accessor calls, so that only the nesting differs.
