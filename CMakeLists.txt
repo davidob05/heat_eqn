@@ -21,6 +21,7 @@ include(CTest)
 add_library(heat_solver 
     src/core/grid.cpp 
     src/core/field2d.cpp
+    src/core/reset_fields.cpp
     src/core/initialise_rod.cpp 
     src/verifier/verifier.cpp 
     src/solver/explicit/time_step.cpp 
@@ -53,6 +54,7 @@ add_executable(unit_tests
     tests/test_time_order.cpp
     tests/test_field2d.cpp
     tests/test_field2d_explicit.cpp
+    tests/test_reset_fields.cpp
     tests/test_verifier_2d.cpp
     tests/test_convergence_2d.cpp)
 
