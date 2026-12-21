@@ -27,12 +27,19 @@
       "displayName": "Release, auto-vectorisation off (benchmark control)",
       "inherits": "release",
       "cacheVariables": { "CMAKE_CXX_FLAGS": "-fno-tree-vectorize" }
+    },
+    {
+      "name": "release-native",
+      "displayName": "Release, -march=native (benchmark comparison with Devito)",
+      "inherits": "release",
+      "cacheVariables": { "CMAKE_CXX_FLAGS": "-march=native" }
     }
   ],
   "buildPresets": [
     { "name": "debug",   "configurePreset": "debug",   "jobs": 8 },
     { "name": "release", "configurePreset": "release", "jobs": 8 },
-    { "name": "release-novec", "configurePreset": "release-novec", "jobs": 8 }
+    { "name": "release-novec", "configurePreset": "release-novec", "jobs": 8 },
+    { "name": "release-native", "configurePreset": "release-native", "jobs": 8 }
   ],
   "testPresets": [
     { "name": "debug",   "configurePreset": "debug",   "output": { "outputOnFailure": true } },

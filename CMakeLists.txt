@@ -39,6 +39,7 @@ target_include_directories(heat_solver PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 add_executable(Main src/main.cpp)
 add_executable(Bench src/bench/bench.cpp)
+add_executable(BenchLayout src/bench/bench_layout.cpp src/bench/step_out_of_place.cpp)
 add_executable(unit_tests 
     tests/test_grid.cpp 
     tests/test_initialise_rod.cpp 
@@ -58,7 +59,7 @@ add_executable(unit_tests
     tests/test_verifier_2d.cpp
     tests/test_convergence_2d.cpp)
 
-foreach(target IN ITEMS heat_solver Main Bench unit_tests)
+foreach(target IN ITEMS heat_solver Main Bench BenchLayout unit_tests)
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 $<$<CONFIG:Debug>:/WX>)
     else()
@@ -71,7 +72,7 @@ foreach(target IN ITEMS heat_solver Main Bench unit_tests)
     endif()
 endforeach()
 
-foreach(target IN ITEMS Main Bench unit_tests)
+foreach(target IN ITEMS Main Bench BenchLayout unit_tests)
     if(NOT MSVC)
         target_link_options(${target} PRIVATE $<$<CONFIG:Debug>:-fsanitize=address>)
     endif()
@@ -79,6 +80,7 @@ endforeach()
 
 target_link_libraries(Main PRIVATE heat_solver)
 target_link_libraries(Bench PRIVATE heat_solver)
+target_link_libraries(BenchLayout PRIVATE heat_solver)
 target_link_libraries(unit_tests PRIVATE Catch2::Catch2WithMain heat_solver)
 
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)

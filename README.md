@@ -11,7 +11,8 @@ on a rod with both ends held at 0. The initial state is a sine mode, `u(x, 0) = 
  - C++17 compiler
  - CMake 3.25 or newer
  - First configure downloads Catch2 so internet is needed
- - Python 3 with `numpy` and `matplotlib` (only for the scripts in `scripts/`); `pip install -r requirements.txt`
+ - Python 3 with `numpy` and `matplotlib` (only for the scripts in `scripts/`), and `devito` for the Devito scripts; `pip install -r requirements.txt`. Devito 4.8.23 needs `numpy` 2.4.3 or older, which is why `numpy` is pinned at 2.4.3.
+ - A C compiler for the Devito scripts, which compile the C they generate at run time
 
 ## Build debug
 ```bash
@@ -44,6 +45,26 @@ cmake --preset release-novec
 cmake --build --preset release-novec --target Bench
 ./build/release-novec/Bench
 ```
+
+`BenchLayout` times the in-place explicit step against the same step written out of place, at four grid sizes. It is built by every preset; compare the plain, no-vectorisation and `-march=native` builds (see "Comparison with Devito" in `docs/results_runtime.md`):
+
+```bash
+cmake --preset release-native
+cmake --build --preset release-native --target BenchLayout
+taskset -c 0 ./build/release-native/BenchLayout
+```
+
+## Devito comparison
+The explicit scheme is also written in [Devito](https://www.devitoproject.org/), which generates and compiles C from the PDE. Run from the project root after building the release `Main`:
+
+```bash
+python3 scripts/heat_devito.py               # convergence table, and the largest pointwise difference from Main
+python3 scripts/heat_devito.py --print-code  # also print the generated C
+python3 scripts/heat_devito_bench.py         # ns per point update at four grid sizes
+DEVITO_LANGUAGE=openmp OMP_NUM_THREADS=4 python3 scripts/heat_devito_bench.py
+```
+
+`scripts/wave_devito.py` solves the 1D wave equation `u_tt = c^2 u_xx` with leapfrog for one standing sine wave and prints the largest error at `t = 1`. Results and the comparison with the C++ step are in `docs/results_runtime.md`, section "Comparison with Devito".
 
 ## Debug vs Release
 Debug is for development (warnings are errors, AddressSanitizer is on), release is for real, optimised runs.
@@ -258,17 +279,19 @@ src/
   verifier/   Sine initial function and exact solution
   writer/     CSV output
   driver/     run_simulation (validation, snapshots, warnings) and the CLI parser
-  bench/      bench.cpp, the runtime benchmark (built as the Bench executable)
+  bench/      bench.cpp, the runtime benchmark (built as the Bench executable), and
+              bench_layout.cpp with step_out_of_place.cpp (built as BenchLayout)
   main.cpp    Command-line entry point
 tests/        Catch2 unit tests (C++, one file per module, plus test_convergence.cpp
               and test_time_order.cpp)
               and Python tests (test_plot.py, test_convergence_script.py,
               test_instability_script.py)
 scripts/      plot.py (plot one run), convergence.py (grid-refinement study, explicit)
-              and instability.py (stable vs unstable r, explicit)
+              and instability.py (stable vs unstable r, explicit);
+              heat_devito.py, heat_devito_bench.py and wave_devito.py (Devito)
 results/      Default output location for CSVs (contents are git-ignored)
 docs/         Kept in git: convergence_table.md, figures (docs/figures/),
               predictions.md (predicted errors and run times before testing)
               and results_runtime.md (measured run times against the predictions)
 ```
-The `src` modules other than `main.cpp` and `bench/` are built into the `heat_solver` library, which `Main`, `Bench` and `unit_tests` link against.
+The `src` modules other than `main.cpp` and `bench/` are built into the `heat_solver` library, which `Main`, `Bench`, `BenchLayout` and `unit_tests` link against.
